@@ -830,7 +830,8 @@ void MainViewController::doSongSearch(const spotify::Track& track) {
                         for (const auto& version : map.Versions) {
                             const SongDetailsCache::Song* cachedSong = nullptr;
                             if (songDetails->songs.FindByHash(version.Hash, cachedSong) && cachedSong) {
-                                if (std::ranges::find(songs, cachedSong) == songs.end()) {
+                                if (songFilterFunction(cachedSong, track) &&
+                                    std::ranges::find(songs, cachedSong) == songs.end()) {
                                     songs.push_back(cachedSong);
                                     ++added;
                                 }
