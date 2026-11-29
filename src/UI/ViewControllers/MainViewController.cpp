@@ -37,79 +37,184 @@ using namespace SpotifySearch::UI::ViewControllers;
 
 namespace SpotifySearch::Filter {
 
+static std::string normalizeText(const std::string& text) {
+    std::string normalized;
+    normalized.reserve(text.size());
+    bool previousWasSpace = true;
+
+    for (std::size_t i = 0; i < text.size(); ++i) {
+        unsigned char c = static_cast<unsigned char>(text[i]);
+
+        if (c < 0x80) {
+            const bool isAsciiAlphaNumeric =
+                (c >= 'a' && c <= 'z') ||
+                (c >= 'A' && c <= 'Z') ||
+                (c >= '0' && c <= '9');
+
+            if (isAsciiAlphaNumeric) {
+                if (c >= 'A' && c <= 'Z') c = static_cast<unsigned char>(c + ('a' - 'A'));
+                normalized.push_back(static_cast<char>(c));
+                previousWasSpace = false;
+            } else if (!previousWasSpace) {
+                normalized.push_back(' ');
+                previousWasSpace = true;
+            }
+            continue;
+        }
+
+        // Lowercase Cyrillic letters without depending on the device locale.
+        if (c == 0xD0 && i + 1 < text.size()) {
+            const unsigned char next = static_cast<unsigned char>(text[i + 1]);
+            if (next >= 0x90 && next <= 0x9F) {
+                normalized.push_back(static_cast<char>(0xD0));
+                normalized.push_back(static_cast<char>(next + 0x20));
+                ++i;
+                previousWasSpace = false;
+                continue;
+            }
+            if (next >= 0xA0 && next <= 0xAF) {
+                normalized.push_back(static_cast<char>(0xD1));
+                normalized.push_back(static_cast<char>(next - 0x20));
+                ++i;
+                previousWasSpace = false;
+                continue;
+            }
+            if (next == 0x81) { // Ё -> ё
+                normalized.push_back(static_cast<char>(0xD1));
+                normalized.push_back(static_cast<char>(0x91));
+                ++i;
+                previousWasSpace = false;
+                continue;
+            }
+        }
+
+        // Keep UTF-8 letters intact (including CJK and other scripts).
+        normalized.push_back(static_cast<char>(c));
+        previousWasSpace = false;
+    }
+
+    if (!normalized.empty() && normalized.back() == ' ') {
+        normalized.pop_back();
+    }
+    return normalized;
+}
+
 static std::vector<std::string> getWords(const std::string& text) {
     std::vector<std::string> words;
+    const std::string normalized = normalizeText(text);
 
-    // Keep only alphanumeric characters and space
-    std::string cleanText;
-    std::copy_if(text.begin(), text.end(),
-                 std::back_inserter(cleanText),
-                 [](unsigned char c) {
-                     return std::isalnum(c) || c == ' ';
-                 });
-
-    // Split into words
-    for (auto&& word : std::views::split(cleanText, ' ')) {
-        if (!word.empty()) { // Ignore empty parts from multiple spaces
+    for (auto&& word : std::views::split(normalized, ' ')) {
+        if (!word.empty()) {
             words.emplace_back(word.begin(), word.end());
         }
     }
-
     return words;
 }
 
-SongFilterFunction DEFAULT_SONG_FILTER_FUNCTION = [](const SongDetailsCache::Song* const song, const spotify::Track& track) {
-    // Remove songs that don't have at least one word from the Spotify track in the name
-    const std::vector<std::string> wordsInTrackName = getWords(track.name);
-    const std::vector<std::string> wordsInSongName = getWords(song->songName());
+static bool isMetadataNoise(const std::string& word) {
+    static const std::vector<std::string> noiseWords = {
+        "feat", "ft", "featuring", "official", "audio", "video",
+        "lyrics", "lyric", "remaster", "remastered", "radio",
+        "edit", "extended", "version", "instrumental"
+    };
+    return std::ranges::find(noiseWords, word) != noiseWords.end();
+}
 
-    bool didMatchAtLeastOneWordFromSongName = false;
-    for (const std::string& word : wordsInTrackName) {
-        if (std::ranges::find(wordsInSongName, word) != wordsInSongName.end()) {
-            didMatchAtLeastOneWordFromSongName = true;
-        }
-    }
+static std::vector<std::string> getMeaningfulWords(const std::string& text) {
+    std::vector<std::string> words = getWords(text);
+    std::erase_if(words, [](const std::string& word) {
+        return isMetadataNoise(word);
+    });
+    return words;
+}
 
-    return didMatchAtLeastOneWordFromSongName;
-};
+static float tokenSimilarity(
+    const std::vector<std::string>& left,
+    const std::vector<std::string>& right
+) {
+    if (left.empty() || right.empty()) return 0.0f;
 
-SongScoreFunction DEFAULT_SONG_SCORE_FUNCTION = [](const spotify::Track& track, const SongDetailsCache::Song& song) {
-    int score = 0;
+    std::vector<bool> matched(right.size(), false);
+    std::size_t intersection = 0;
 
-    // Song name
-    if (std::ranges::equal(
-            song.songName(), track.name,
-            [](unsigned char c1, unsigned char c2) {
-                return std::tolower(c1) == std::tolower(c2);
-            })) {
-        score += 1000;
-    } else {
-        const std::vector<std::string> wordsInTrackName = getWords(track.name);
-        const std::vector<std::string> wordsInSongName = getWords(song.songName());
-
-        // One point for every word in the song name
-        for (const std::string& word : wordsInTrackName) {
-            if (std::ranges::find(wordsInSongName, word) != wordsInSongName.end()) {
-                score += (100.0f * ((float) word.size() / (float) 10));
+    for (const std::string& leftWord : left) {
+        for (std::size_t i = 0; i < right.size(); ++i) {
+            if (!matched[i] && leftWord == right[i]) {
+                matched[i] = true;
+                ++intersection;
+                break;
             }
         }
     }
 
-    // Song artists
-    const std::string songArtistLowercase = SpotifySearch::Utils::toLowerCase(song.songAuthorName());
-    std::vector<std::string> trackArtists;
-    for (const spotify::Artist& artist : track.artists) {
-        const std::string artistNameLowercase = SpotifySearch::Utils::toLowerCase(artist.name);
-        if (songArtistLowercase.contains(artistNameLowercase)) {
-            score += 100;
-        }
+    return (2.0f * static_cast<float>(intersection)) /
+           static_cast<float>(left.size() + right.size());
+}
+
+struct MatchScores {
+    float title = 0.0f;
+    float artist = 0.0f;
+};
+
+static MatchScores getMatchScores(const spotify::Track& track, const SongDetailsCache::Song& song) {
+    MatchScores result;
+
+    const std::string normalizedTrackTitle = normalizeText(track.name);
+    const std::string normalizedSongTitle = normalizeText(song.songName());
+
+    if (!normalizedTrackTitle.empty() && normalizedTrackTitle == normalizedSongTitle) {
+        result.title = 1.0f;
+    } else {
+        result.title = tokenSimilarity(
+            getMeaningfulWords(track.name),
+            getMeaningfulWords(song.songName())
+        );
     }
 
-    // Increase score based on upvotes
-    score += std::min(80, static_cast<int>((float) song.upvotes / (float) 10));
+    const std::string normalizedSongArtist = normalizeText(song.songAuthorName());
+    const std::vector<std::string> songArtistWords = getMeaningfulWords(song.songAuthorName());
 
-    // Decrease score based on downvotes
-    score -= std::min(80, static_cast<int>((float) song.downvotes / 5));
+    for (const spotify::Artist& artist : track.artists) {
+        const std::string normalizedArtist = normalizeText(artist.name);
+        if (!normalizedArtist.empty() && normalizedSongArtist.find(normalizedArtist) != std::string::npos) {
+            result.artist = 1.0f;
+            break;
+        }
+
+        result.artist = std::max(
+            result.artist,
+            tokenSimilarity(getMeaningfulWords(artist.name), songArtistWords)
+        );
+    }
+
+    return result;
+}
+
+SongFilterFunction DEFAULT_SONG_FILTER_FUNCTION = [](const SongDetailsCache::Song* const song, const spotify::Track& track) {
+    const MatchScores match = getMatchScores(track, *song);
+
+    // Accept title variants, punctuation differences, featured artists and artist-only matches.
+    return match.title >= 0.22f ||
+           match.artist >= 0.66f ||
+           (match.title >= 0.12f && match.artist >= 0.35f);
+};
+
+SongScoreFunction DEFAULT_SONG_SCORE_FUNCTION = [](const spotify::Track& track, const SongDetailsCache::Song& song) {
+    const MatchScores match = getMatchScores(track, song);
+
+    int score = static_cast<int>(match.title * 1800.0f + match.artist * 1600.0f);
+    if (match.title >= 0.999f) {
+        score += 5000;
+    } else if (match.title >= 0.85f) {
+        score += 900;
+    }
+    if (match.artist >= 0.95f) {
+        score += 900;
+    }
+
+    // Community votes are only tie-breakers; they must not outrank a real title match.
+    score += std::min(60, static_cast<int>(song.upvotes / 100));
+    score -= std::min(60, static_cast<int>(song.downvotes / 100));
 
     return score;
 };
@@ -646,51 +751,150 @@ void MainViewController::doSongSearch(const spotify::Track& track) {
     const Filter::SongFilterFunction songFilterFunction = currentSongFilter_;
     const Filter::SongScoreFunction songScoreFunction = currentSongScore_;
     std::thread([this, track, customSongFilter, songFilterFunction, songScoreFunction]() {
-        SongDetailsCache::SongDetails* songDetails = SongDetailsCache::SongDetails::Init().get();
+        // Refresh the shared map index if its last scrape is older than one hour.
+        SongDetailsCache::SongDetails* songDetails = SongDetailsCache::SongDetails::Init(1).get();
 
-        auto filterStage1StartTime = std::chrono::high_resolution_clock::now();
-        std::vector<const SongDetailsCache::Song*> songs = songDetails->FindSongs([customSongFilter](const SongDetailsCache::SongDifficulty& songDifficulty) {
-            // Difficulty
-            const std::vector<SongDetailsCache::MapDifficulty>& filterMapDifficulties = customSongFilter.difficulties_;
-            if (!filterMapDifficulties.empty()) {
-                const SongDetailsCache::MapDifficulty mapDifficulty = songDifficulty.difficulty;
-                if (!std::ranges::contains(filterMapDifficulties, mapDifficulty)) {
+        const auto collectSongs = [&](const bool applyDifficultyFilter) {
+            return songDetails->FindSongs([&](const SongDetailsCache::SongDifficulty& songDifficulty) {
+                if (applyDifficultyFilter && !customSongFilter.difficulties_.empty()) {
+                    const SongDetailsCache::MapDifficulty mapDifficulty = songDifficulty.difficulty;
+                    if (!std::ranges::contains(customSongFilter.difficulties_, mapDifficulty)) {
+                        return false;
+                    }
+                }
+
+                if (!customSongFilter.includeDownloadedSongs_ &&
+                    SongCore::API::Loading::GetLevelByHash(songDifficulty.song().hash())) {
                     return false;
+                }
+
+                return true;
+            });
+        };
+
+        auto filterMatches = [&](std::vector<const SongDetailsCache::Song*>& candidates) {
+            candidates.erase(
+                std::remove_if(
+                    candidates.begin(), candidates.end(),
+                    [songFilterFunction, track](const SongDetailsCache::Song* song) {
+                        return !songFilterFunction(song, track);
+                    }),
+                candidates.end());
+        };
+
+        const auto filterStartTime = std::chrono::high_resolution_clock::now();
+        std::vector<const SongDetailsCache::Song*> songs = collectSongs(true);
+        filterMatches(songs);
+
+        // The selected difficulty is a preference, not a reason to hide a song completely.
+        if (songs.empty() && !customSongFilter.difficulties_.empty()) {
+            SpotifySearch::Log.info("No match at the selected difficulty; retrying with any available difficulty");
+            songs = collectSongs(false);
+            filterMatches(songs);
+        }
+
+        SpotifySearch::Log.info(
+            "Local fuzzy search: songs = {} time = {} ms.",
+            songs.size(),
+            std::chrono::duration_cast<std::chrono::milliseconds>(
+                std::chrono::high_resolution_clock::now() - filterStartTime
+            ).count()
+        );
+
+        int bestLocalScore = 0;
+        for (const SongDetailsCache::Song* song : songs) {
+            bestLocalScore = std::max(bestLocalScore, songScoreFunction(track, *song));
+        }
+
+        // The local SongDetails snapshot is fast, but it can lag behind BeatSaver.
+        // Ask BeatSaver directly when the local candidates are missing or weak, then
+        // resolve returned hashes against SongDetails so the existing UI/download flow
+        // can continue to use the same stable Song objects.
+        if (songs.empty() || bestLocalScore < 3000) {
+            const auto appendLiveResults = [&](const std::string& query) {
+                try {
+                    BeatSaver::API::SearchQueryOptions options;
+                    options.query = query;
+                    options.sortOrder = BeatSaver::API::SearchSortOrder::Relevance;
+                    options.automapper = BeatSaver::API::Filter::Exclude;
+
+                    const auto response = BeatSaver::API::GetPage(0, options);
+                    if (!response.IsSuccessful() || !response.responseData) {
+                        SpotifySearch::Log.warn("Live BeatSaver search failed for query: {}", query);
+                        return std::size_t{0};
+                    }
+
+                    std::size_t added = 0;
+                    std::size_t notIndexed = 0;
+                    for (const auto& map : response.responseData->Docs) {
+                        for (const auto& version : map.Versions) {
+                            const SongDetailsCache::Song* cachedSong = nullptr;
+                            if (songDetails->songs.FindByHash(version.Hash, cachedSong) && cachedSong) {
+                                if (songFilterFunction(cachedSong, track) &&
+                                    std::ranges::find(songs, cachedSong) == songs.end()) {
+                                    songs.push_back(cachedSong);
+                                    ++added;
+                                }
+                            } else {
+                                ++notIndexed;
+                            }
+                        }
+                    }
+
+                    SpotifySearch::Log.info(
+                        "Live BeatSaver search: query='{}', maps={}, cached matches={}, not in local index={}",
+                        query,
+                        response.responseData->Docs.size(),
+                        added,
+                        notIndexed
+                    );
+                    return added;
+                } catch (const std::exception& exception) {
+                    SpotifySearch::Log.warn("Live BeatSaver search exception: {}", exception.what());
+                    return std::size_t{0};
+                }
+            };
+
+            std::string liveQuery = track.name;
+            for (const spotify::Artist& artist : track.artists) {
+                if (!artist.name.empty()) {
+                    liveQuery += " " + artist.name;
                 }
             }
 
-            // Show downloaded songs
-            if (!customSongFilter.includeDownloadedSongs_) {
-                if (SongCore::API::Loading::GetLevelByHash(songDifficulty.song().hash())) {
-                    return false;
-                }
+            const std::size_t liveMatches = appendLiveResults(liveQuery);
+            if (liveMatches == 0 && !track.name.empty()) {
+                appendLiveResults(track.name);
             }
+        }
 
-            return true;
-        });
-        SpotifySearch::Log.info("Filter stage 1: songs = {} time = {} ms.", songs.size(), std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::high_resolution_clock::now() - filterStage1StartTime).count());
+        // Rank once, then keep only the best results. The old comparator recalculated
+        // the score repeatedly while sorting the entire database.
+        std::vector<std::pair<int, const SongDetailsCache::Song*>> rankedSongs;
+        rankedSongs.reserve(songs.size());
+        for (const SongDetailsCache::Song* song : songs) {
+            rankedSongs.emplace_back(songScoreFunction(track, *song), song);
+        }
 
-        // Filter songs
-        auto filterStage2StartTime = std::chrono::high_resolution_clock::now();
-        songs.erase(
-            std::remove_if(
-                songs.begin(), songs.end(),
-                [songFilterFunction, track](const SongDetailsCache::Song* song) {
-                    return !songFilterFunction(song, track);
-                }),
-            songs.end());
-        SpotifySearch::Log.info("Filter stage 2: songs = {} time = {} ms.", songs.size(), std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::high_resolution_clock::now() - filterStage2StartTime).count());
+        constexpr std::size_t MAX_SEARCH_RESULTS = 40;
+        const std::size_t resultCount = std::min(MAX_SEARCH_RESULTS, rankedSongs.size());
+        std::partial_sort(
+            rankedSongs.begin(),
+            rankedSongs.begin() + resultCount,
+            rankedSongs.end(),
+            [](const auto& a, const auto& b) {
+                return a.first > b.first;
+            }
+        );
+        rankedSongs.resize(resultCount);
 
-        // Sort songs
-        auto sortStartTime = std::chrono::high_resolution_clock::now();
-        std::stable_sort(songs.begin(), songs.end(), [&](const SongDetailsCache::Song* const a, const SongDetailsCache::Song* const b) {
-            return songScoreFunction(track, *a) > songScoreFunction(track, *b);
-        });
-        SpotifySearch::Log.info("Sort time: {} ms.", std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::high_resolution_clock::now() - sortStartTime).count());
+        songs.clear();
+        songs.reserve(rankedSongs.size());
+        for (const auto& [score, song] : rankedSongs) {
+            songs.push_back(song);
+        }
 
-        /*for (int i = 0; i < std::min(10, (int) songs.size()); ++i) {
-            SpotifySearch::Log.info("[{}] SCORE: {} SONG: {}", i, currentSongScore_(track, *songs.at(i)), songs.at(i)->songName());
-        }*/
+        SpotifySearch::Log.info("Search completed with {} results", songs.size());
 
         BSML::MainThreadScheduler::Schedule([this, track, songs]() {
             // Check if the user canceled the selection
@@ -719,7 +923,7 @@ void MainViewController::doSongSearch(const spotify::Track& track) {
             if (songs.empty()) {
                 searchResultsListViewErrorContainer_->get_gameObject()->set_active(true);
                 searchResultsList_->get_gameObject()->set_active(false);
-                searchResultsListStatusTextView_->set_text("No Songs");
+                searchResultsListStatusTextView_->set_text("No Maps Found");
             }
 
             searchResultItems_ = songs;
